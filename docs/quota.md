@@ -246,8 +246,9 @@ the keyring's token, and that login needs `codex login` again.
 
 A `claude setup-token` token lasts a year and never rotates, which suits an
 unattended worker, but it carries the inference scope only: the usage endpoint
-refuses it with HTTP 403, so a worker whose only credential is that token has no
-usage reading and starts no Claude work.
+refuses it with HTTP 403. A worker whose only credential is that token can pace by
+Claude's replies instead, within the limits described
+[below](#only-the-setup-token-limits-read-from-claudes-replies).
 
 `TAUCETI_CLAUDE_USAGE_CREDENTIALS` names a second credential for the same
 account, from an ordinary `claude` sign-in: either a Claude config directory or
@@ -344,6 +345,31 @@ stripped of its refresh token. These agents work on a copy, so a renewal they
 make is not kept: for them an expired token blocks even when the file holds a
 refresh token, and something other than the worker has to keep that login
 current, since `--auto-refresh` renews only the usage login.
+
+### Only the setup-token: limits read from Claude's replies
+
+With `CLAUDE_CODE_OAUTH_TOKEN` set, no Claude login on file and no
+`TAUCETI_CLAUDE_USAGE_CREDENTIALS`, the worker paces by the limits that every
+Claude reply states, since the usage endpoint refuses such a token. It covers the
+phases whose agents run on the host and inherit the variable. `review`,
+`security-audit` and Bubble agents are given a credentials file instead, so a
+worker that includes one of those phases still needs the file. That file may hold
+the same setup-token, without a `refreshToken`, and is then paced the same way.
+
+While agents run, their own `rate_limit_event`s keep the reading current. When
+work is about to start and the last reading is missing or older than 20 minutes,
+the worker makes one small `claude -p` call on Haiku to get one, at most every 15
+minutes per token across the host. `tauceti status`, the dashboard and `doctor`
+never make it, nor does an `auto` worker that runs Codex. A pacing curve that
+allows no spend at all also prevents it, unless `--ignore-quota` is given.
+`TAUCETI_CLAUDE_PROBE_MODEL` selects another model.
+
+A reply can leave out the five-hour window, which Claude Code documents as normal.
+If an earlier reply reported that window and it has not reset yet, its last figure
+stands. Otherwise the window is treated as not open and only the weekly limit
+paces the worker. Reaching a five-hour limit nobody reported is still caught: the
+refused run is recorded as a model refusal, as on any other login. If no reading
+can be taken, ordinary work waits, and `--ignore-quota` starts it.
 
 ## macOS and the login Keychain
 

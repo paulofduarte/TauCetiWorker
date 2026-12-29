@@ -151,6 +151,7 @@ from .quota import (
     _safe_exists,
     claude_agent_credential_route,
     claude_dir,
+    claude_environment_login,
     claude_usage_configuration_problem,
     claude_usage_credentials,
     claude_usage_identity_verified,
@@ -2167,7 +2168,15 @@ def cmd_host_doctor(args) -> int:
             note += f", id {acct.account_id}"
         rows.append(("codex account", acct.describes_an_account and not acct.conflict, note))
     claude_creds = claude_dir(cfg.home) / ".credentials.json"
-    if _safe_exists(claude_creds) or sys.platform != "darwin" or claude_usage_credentials() is not None:
+    if not _safe_exists(claude_creds) and claude_environment_login(None):
+        rows.append(
+            (
+                "claude creds",
+                True,
+                f"$CLAUDE_CODE_OAUTH_TOKEN; review, security-audit and --bubble need {claude_creds}",
+            )
+        )
+    elif _safe_exists(claude_creds) or sys.platform != "darwin" or claude_usage_credentials() is not None:
         rows.append(("claude creds", _safe_exists(claude_creds), str(claude_creds)))
     else:
         # macOS keeps Claude creds in the login Keychain, not a file; the pacer reads them there.

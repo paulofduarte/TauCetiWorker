@@ -175,7 +175,9 @@ def cmd_loop(args, cfg: Config, *, only: list[str], agent: str, prs: tuple[int, 
                 # model refusals stop the round and use the existing no-progress backoff.
                 if agent == "auto":
                     raise SystemExit("--ignore-quota --loop needs an explicit --agent (codex/claude)")
-                _chosen, snap = choose_model(cfg, agent, quota_cmd, refresh=True, renew=True, _wait=quota_wait)
+                _chosen, snap = choose_model_for_launch(
+                    cfg, agent, quota_cmd, refresh=True, ignore_quota=True, _wait=quota_wait
+                )
                 prov = snap.get(agent)
                 verdict = _ignore_quota_verdict(_chosen, prov)
                 if verdict == "wait":
@@ -199,7 +201,7 @@ def cmd_loop(args, cfg: Config, *, only: list[str], agent: str, prs: tuple[int, 
                     log(f"quota: {agent} usage telemetry temporarily unavailable; --ignore-quota set — attempting work")
                 model = agent
             else:
-                model, snap = choose_model(cfg, agent, quota_cmd, refresh=True, renew=True, _wait=quota_wait)
+                model, snap = choose_model_for_launch(cfg, agent, quota_cmd, refresh=True, _wait=quota_wait)
                 if model is None:
                     # Wake for whichever provider can change first. An idle/unknown alternative may
                     # become usable at the next poll, so another provider's distant reset or long
@@ -548,6 +550,32 @@ def choose_model(
     return result
 
 
+def choose_model_for_launch(
+    cfg: Config,
+    agent: str,
+    quota_cmd: str | None,
+    *,
+    refresh: bool = False,
+    ignore_quota: bool = False,
+    **waiting,
+) -> tuple[str | None, dict]:
+    """choose_model for a caller about to start work, which may therefore renew a token and, for agents on
+    an environment token, spend one small Claude call to learn that account's limits. The call is made
+    only when Claude is what would run: an `auto` selection that found Codex available never makes it."""
+    result = choose_model(cfg, agent, quota_cmd, refresh=refresh, renew=True, **waiting)
+    if quota_cmd or agent not in ("auto", "claude") or result[0] not in (None, "claude"):
+        return result
+    if not os.environ.get("CLAUDE_CODE_OAUTH_TOKEN", "").strip():
+        return result
+    try:
+        quota = Quota(cfg)
+        probed = quota.claude_probe_due(ignore_quota=ignore_quota) and quota.probe_claude_usage()
+    except Exception as e:
+        log(f"claude quota: usage probe failed ({type(e).__name__}: {e})")
+        return result
+    return choose_model(cfg, agent, quota_cmd, refresh=refresh, renew=True, **waiting) if probed else result
+
+
 def _wait_for_quota(wait: QuotaWait, nap: float, quota_cmd: str | None):
     if quota_cmd or not wait.deadlines:
         time.sleep(nap)
@@ -635,7 +663,7 @@ def resolve_work_model(
             "--ignore-quota needs an explicit paced --agent (codex/claude/agy); 'auto' can't choose without the pacer"
         )
     # The round is deciding what it will actually launch, so the token it hands the agent must be live.
-    chosen, snap = choose_model(cfg, agent, quota_cmd, refresh=fresh, renew=True)
+    chosen, snap = choose_model_for_launch(cfg, agent, quota_cmd, refresh=fresh, ignore_quota=ignore_quota)
     if (ignore_quota or already_paced) and not quota_cmd:
         # Match the loop's decision, including telemetry-only failures.
         verdict = _ignore_quota_verdict(chosen, snap.get(agent))

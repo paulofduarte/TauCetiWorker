@@ -32,7 +32,7 @@ from uuid import uuid4
 
 from . import oauth as credential_refresh
 from .config import Config, log
-from .constants import AGY_CMD, ALLOWED_TASKS, AUTHORING_DEFAULTS, POLL, SANDBOX_DEFAULT
+from .constants import AGY_CMD, ALLOWED_TASKS, AUTHORING_DEFAULTS, CLAUDE_CMD, POLL, SANDBOX_DEFAULT
 from .github import GitHubError
 
 
@@ -715,8 +715,21 @@ def _claude_readings(payload: dict, now: float | None = None) -> list[Reading]:
 # renewed token. A macOS Keychain read is a subprocess, too costly for every rate_limit_event.
 CLAUDE_STREAM_CREDS_RECHECK_S = 60
 
+# A probe call: one minimal model request, made only when work is about to start on an environment token
+# (claude_environment_login) that has no current reading. Its reply carries the account's limits.
+CLAUDE_PROBE_INTERVAL_S = 15 * 60
+CLAUDE_PROBE_TIMEOUT_S = 120
+CLAUDE_PROBE_MODEL = "claude-haiku-5-5"
+CLAUDE_PROBE_PROMPT = "Reply with OK only."
+CLAUDE_NO_REPLY_READING = (
+    "no usage reading yet for $CLAUDE_CODE_OAUTH_TOKEN; it is taken from Claude's replies when work starts"
+)
+# Prefix of the account key of an environment token, whose only readings come from replies.
+_CLAUDE_TOKEN_ACCOUNT = "token:"
+_FROM_ENVIRONMENT = "fromEnvironment"
 
-def _claude_stream_payload(windows: object, observed_at: float) -> dict | None:
+
+def _claude_stream_payload(windows: object, observed_at: float, *, session_optional: bool = False) -> dict | None:
     """Claude Code's `rate_limit_info.unifiedWindows`, rewritten in the usage endpoint's flat shape
     (`five_hour` / `seven_day`, each `{utilization: percent, resets_at: ISO-8601}`), or None when it
     does not describe BOTH windows that gate the worker with a usable figure and a live clock.
@@ -727,13 +740,21 @@ def _claude_stream_payload(windows: object, observed_at: float) -> dict | None:
     So does a reset clock at or before `observed_at`: the endpoint classifier reads an elapsed clock as
     the idle gap after a reset, which is right for a live endpoint answer but not for an event that may
     describe a window that has since ended. A figure that is already a percentage would read 100 times
-    too high, which blocks rather than permits."""
-    if not isinstance(windows, dict) or not _finite_num(observed_at):
-        return None
+    too high, which blocks rather than permits.
+
+    `session_optional` is for a token whose only readings are its replies. Claude Code documents that
+    either window may be absent, and a reply that omits `five_hour` entirely has nothing else to offer,
+    so that window is recorded as not open (null) instead of discarding the weekly figure. A five-hour
+    record that is present but unreadable still rejects the reading, and the weekly is always needed."""
     from datetime import UTC, datetime
 
+    if not isinstance(windows, dict) or not _finite_num(observed_at):
+        return None
     payload = {}
     for key in ("five_hour", "seven_day"):
+        if session_optional and key == "five_hour" and key not in windows:
+            payload[key] = None
+            continue
         window = windows.get(key)
         if not isinstance(window, dict):
             return None
@@ -1173,6 +1194,28 @@ def claude_agent_credential_route(phases: list[str], *, bubble: bool) -> str:
     if "review" in selected or (bubble and any(SANDBOX_DEFAULT.get(phase, False) for phase in selected)):
         return "file"
     return "environment"
+
+
+def claude_environment_login(login: dict | None) -> dict | None:
+    """The login to pace by when agents run on $CLAUDE_CODE_OAUTH_TOKEN and nothing can ask the usage
+    endpoint about that account, else None. `login` is the file or Keychain login, if there is one.
+
+    A `claude setup-token` token has the inference scope only, and the usage endpoint refuses it (HTTP
+    403, `user:profile` required). Every model reply still states the account's limits, so such a token
+    is paced by those (Quota._claude_reply_read). This applies when there is no other login and every
+    selected phase's agent inherits the variable, or when the login on file is that same inference-only
+    token. Any other login keeps its existing meaning, as does a separate usage login."""
+    token = os.environ.get("CLAUDE_CODE_OAUTH_TOKEN", "").strip()
+    if not token or claude_usage_credentials() is not None or os.environ.get("TAUCETI_CLAUDE_BILLING") == "api":
+        return None
+    on_file = _as_dict(login).get("accessToken")
+    if on_file:
+        scopes = login.get("scopes")
+        if on_file != token or login.get("refreshToken") or "user:profile" in (scopes or ()):
+            return None
+    elif os.environ.get("TAUCETI_CLAUDE_AGENT_CREDENTIAL", "environment") != "environment":
+        return None  # review, audit and Bubble agents are given the file, never the variable
+    return {"accessToken": token, _FROM_ENVIRONMENT: True}
 
 
 def claude_agent_credentials(cfg) -> tuple[Path, ...]:
@@ -1809,6 +1852,7 @@ class Quota:
                 if sys.platform == "darwin" and usage is None
                 else _as_dict(reader(usage or source / ".credentials.json")).get("claudeAiOauth")
             )
+            value = claude_environment_login(value) or value
         elif provider == "agy":
             source = self._agy_creds_source()
             value = {"source": str(source)}
@@ -1837,15 +1881,19 @@ class Quota:
         """(credential fingerprint, account key) from ONE credential snapshot, frozen at launch so an
         account switch cannot receive this run's readings (a renewal on the same account can; see
         _claude_stream_fp). None when unavailable, or when the agent's own credential is not tied to
-        that account: an agent authenticating with $CLAUDE_CODE_OAUTH_TOKEN, or a separate usage login
-        whose account is not verified to be the agents'. Never raises, since stream sharing must not
-        become a launch dependency."""
+        that account: an agent authenticating with a $CLAUDE_CODE_OAUTH_TOKEN that is not the paced
+        login (claude_environment_login), or a separate usage login whose account is not verified to be
+        the agents'. Never raises, since stream sharing must not become a launch dependency."""
         try:
-            if str(agent_env.get("CLAUDE_CODE_OAUTH_TOKEN") or "").strip() or (
-                claude_usage_credentials() is not None and not claude_usage_identity_verified(self.cfg)
-            ):
-                return None
+            token = str(agent_env.get("CLAUDE_CODE_OAUTH_TOKEN") or "").strip()
             oauth, _ = self._claude_creds()
+            if (oauth or {}).get(_FROM_ENVIRONMENT):
+                if not token:  # this agent reads the file
+                    token = (self._claude_agent_creds()[0] or {}).get("accessToken")
+                if token != oauth["accessToken"]:
+                    return None
+            elif token or (claude_usage_credentials() is not None and not claude_usage_identity_verified(self.cfg)):
+                return None
             fp = self._fingerprint((oauth or {}).get("accessToken"))
             return (fp, self._claude_account_key(oauth)) if fp else None
         except Exception:
@@ -1931,7 +1979,9 @@ class Quota:
         if not fp:
             return False
         observed_at = time.time() if observed_at is None else observed_at
-        payload = _claude_stream_payload(windows, observed_at)
+        payload = _claude_stream_payload(
+            windows, observed_at, session_optional=account.startswith(_CLAUDE_TOKEN_ACCOUNT)
+        )
         if payload is None:
             return False
         valid_until = _claude_valid_until(_claude_readings(payload, observed_at), observed_at)
@@ -1953,6 +2003,17 @@ class Quota:
                     # headers. Never lower a stored figure for the same window (same reset clock).
                     for old in _claude_readings(existing["payload"], at):
                         new = payload[_FLAT_KEY[old.window]]
+                        if new is None:
+                            # The reply left this window out. One known to be open is still open until
+                            # its own reset, so its last figure stands rather than reading as idle.
+                            if old.state == STATE_ACTIVE and old.resets_at and old.resets_at > observed_at:
+                                from datetime import UTC, datetime
+
+                                payload[_FLAT_KEY[old.window]] = {
+                                    "utilization": old.used,
+                                    "resets_at": datetime.fromtimestamp(old.resets_at, UTC).isoformat(),
+                                }
+                            continue
                         if (
                             old.state == STATE_ACTIVE
                             and old.used is not None
@@ -1960,7 +2021,97 @@ class Quota:
                             and abs(old.resets_at - _parse_iso(new["resets_at"])) <= CLAUDE_RESET_SKEW_S
                         ):
                             new["utilization"] = max(new["utilization"], old.used)
+            valid_until = _claude_valid_until(_claude_readings(payload, observed_at), observed_at)
             return self._store_raw("claude", payload, fp, valid_until, observed_at, source="claude-stream")
+
+    def _claude_reply_read(self, fp: str | None) -> Provider:
+        """The verdict for an environment token, from readings its own agents' replies left. A pure read:
+        it asks no endpoint and makes no request. Without a current reading it is unavailable, as a
+        telemetry gap rather than a refusal; probe_claude_usage is what fills that gap at launch."""
+        self._usage_token_fps = getattr(self, "_usage_token_fps", {}) | {"claude": fp}
+        cached = self._cached_claude(fp)
+        if cached is not None:
+            result = self._from_cached_claude(cached)[0]
+        else:
+            result = self._telemetry_failure("claude", fp, CLAUDE_NO_REPLY_READING)
+        return self._with_model_refusal("claude", result)
+
+    def claude_probe_due(self, *, ignore_quota: bool = False) -> bool:
+        """Whether starting Claude work now needs a probe call: agents run on an environment token, and
+        its last reading is missing or old enough that the usage endpoint would have been asked again.
+        Not while a model refusal or a known exhaustion holds, and not when the pacing curve allows no
+        spend at all, unless --ignore-quota overrides pacing."""
+        oauth, _ = self._claude_creds()
+        if not (oauth or {}).get(_FROM_ENVIRONMENT):
+            return False
+        if not ignore_quota and max(budget for _t, budget in pace_curve("claude")) <= 0:
+            return False
+        fp = self._fingerprint(oauth["accessToken"])
+        verdict = self._claude_reply_read(fp)
+        if verdict.model_refusal or any(w.status == STATUS_EXHAUSTED for w in verdict.windows):
+            return False
+        cached = self._cached_claude(fp)
+        if cached is None:
+            return True
+        recent = time.time() - cached[1] < CLAUDE_USAGE_REFRESH_S
+        return not (recent and (verdict.available or (verdict.next_eligible or 0) > time.time()))
+
+    def probe_claude_usage(self) -> bool:
+        """Take a usage reading for an environment token from one minimal model call, and return whether
+        one newer than the call was stored. The call is an ordinary `claude -p` turn on the cheapest
+        model; its rate_limit_event reaches note_claude_stream_windows through run_agent_proc like any
+        agent's, and a refusal of the call is recorded as a model refusal. Pacing then decides on that
+        reading as on any other.
+
+        At most one call per token every CLAUDE_PROBE_INTERVAL_S, recorded under the usage lock (never
+        waited for), so sibling workers do not all probe. Never raises."""
+        try:
+            env = dict(os.environ)
+            identity = self.claude_stream_identity(env)
+            if not identity or not identity[1].startswith(_CLAUDE_TOKEN_ACCOUNT):
+                return False
+            fp, account = identity
+            started = time.time()
+            with self._try_usage_lock(account) as held:
+                if not held:
+                    return False
+                marker = self._usage_dir("claude") / f"probe-claude-{fp}.json"
+                last = _as_dict(_read_json_file(marker)).get("at")
+                if _finite_num(last) and 0 <= started - last < CLAUDE_PROBE_INTERVAL_S:
+                    return False
+                _write_json_atomic(marker, {"at": started})  # unrecorded, probes would be unbounded
+            from .agents import run_agent_proc
+
+            env.pop("ANTHROPIC_API_KEY", None)  # bill the subscription whose limits are being read
+            env.pop("ANTHROPIC_AUTH_TOKEN", None)
+            model = os.environ.get("TAUCETI_CLAUDE_PROBE_MODEL") or CLAUDE_PROBE_MODEL
+            argv = [*(shlex.split(CLAUDE_CMD) or ["claude"]), "-p", CLAUDE_PROBE_PROMPT]
+            argv += ["--output-format", "stream-json", "--verbose", "--max-turns", "1", "--model", model]
+            argv += ["--disable-slash-commands"]
+            cancel = threading.Event()
+            timer = threading.Timer(CLAUDE_PROBE_TIMEOUT_S, cancel.set)
+            timer.daemon = True
+            log("claude quota: no current reading for $CLAUDE_CODE_OAUTH_TOKEN — probing with one small Claude call")
+            try:
+                with tempfile.TemporaryDirectory(prefix="tauceti-claude-probe-") as cwd:
+                    timer.start()
+                    run_agent_proc(
+                        argv,
+                        env=env,
+                        cwd=Path(cwd),
+                        logdir=Path(getattr(self.cfg, "logdir", None) or self.cache_dir),
+                        label="quota-probe-claude",
+                        provider="claude",
+                        cancel_event=cancel,
+                        quota_cfg=self.cfg,
+                    )
+            finally:
+                timer.cancel()
+            entry = _as_dict(_read_json_file(self._raw_path("claude", fp)))
+            return entry.get("fp") == fp and _finite_num(entry.get("fetched_at")) and entry["fetched_at"] >= started
+        except Exception as e:
+            log(f"claude quota: usage probe failed ({type(e).__name__}: {e})")
+            return False
 
     def _model_refusal_path(self, provider: str, credential: str) -> Path:
         return self._usage_dir(provider) / f"model-refusal-{provider}-{self._fingerprint(credential)}.json"
@@ -2858,7 +3009,9 @@ class Quota:
         usage = claude_usage_credentials()
         if usage is not None:
             return _as_dict(_as_dict(_read_json_file(usage)).get("claudeAiOauth")) or None, False
-        return self._claude_agent_creds()
+        oauth, from_keychain = self._claude_agent_creds()
+        environment = claude_environment_login(oauth)
+        return (environment, False) if environment else (oauth, from_keychain)
 
     def _claude_agent_creds(self) -> tuple[dict | None, bool]:
         """The login the agents launch with, whatever usage login the pacer reads; see _claude_creds."""
@@ -3036,6 +3189,8 @@ class Quota:
         unusable = self._claude_launch_credential_unusable()
         if unusable:
             return Provider("claude", False, None, error=unusable)
+        if oauth.get(_FROM_ENVIRONMENT):
+            return self._claude_reply_read(self._fingerprint(oauth["accessToken"]))
         # The cache is keyed by the access token: a rotation to a different account changes it (forcing a
         # re-fetch); an external same-account refresh also changes it, costing one harmless extra fetch.
         # Account cooldown identity is deliberately stable across token refreshes.
@@ -3283,6 +3438,8 @@ class Quota:
         """
         if oauth is None:
             oauth, _kc = self._claude_creds()
+        if (oauth or {}).get(_FROM_ENVIRONMENT):
+            return f"{_CLAUDE_TOKEN_ACCOUNT}{self._fingerprint(oauth['accessToken'])}"
         for key in ("accountUuid", "account_uuid", "accountId", "organizationUuid", "emailAddress"):
             val = (oauth or {}).get(key)
             if isinstance(val, str) and val:
